@@ -1,5 +1,6 @@
-# Heating: restore scheduled setpoints, run by the "mains restored -> unpause"
-# automation after unpausing (the CC rejects setpoint writes while paused).
+# Heating: restore scheduled setpoints. No automation calls it, and it isn't
+# deployed to rpi51. Run it only while the CC is unpaused, because the CC
+# rejects setpoint writes while paused.
 # Local only: sets each room's HA climate target, which the bridge turns into
 # PATCH /api/rooms. It re-applies the setpoint the CC schedule holds at that
 # moment; it is not the frost mechanism (house Pause is), it only clears a frost

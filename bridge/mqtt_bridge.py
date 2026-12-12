@@ -18,6 +18,7 @@ import logging
 import os
 import signal
 import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -28,6 +29,19 @@ LOG = logging.getLogger("dlre.bridge")
 PEER_URL = os.environ.get("PEER_URL", "http://peer:20558")
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "30"))
 REQUEST_TIMEOUT = float(os.environ.get("REQUEST_TIMEOUT", "30"))
+
+# Every CC read costs one grid call, and GET /api/rooms crashes CC firmware
+# 4.2.1797 on roughly 1 call in 400, rebooting the controller. CC state is
+# therefore read as a single GET /api/world -- modes, allRooms,
+# temperatureSettings and onOffDevices in one ~7 kB payload, ~7 s -- on a slow
+# cadence, and a write schedules one extra read instead of polling faster.
+# POLL_SECONDS drives only peer_op("status"), which is local to the container
+# and costs the CC nothing.
+WORLD_POLL_SECONDS = float(os.environ.get("WORLD_POLL_SECONDS", "900"))
+# Settle time between a write and its confirming read.
+WRITE_REFRESH_SECONDS = float(os.environ.get("WRITE_REFRESH_SECONDS", "3"))
+# Retry cadence while a CC read is failing (CC rebooting or off-grid).
+FAIL_RETRY_SECONDS = float(os.environ.get("FAIL_RETRY_SECONDS", "120"))
 
 MQTT_HOST = os.environ.get("MQTT_HOST", "127.0.0.1")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
@@ -74,7 +88,9 @@ def peer_op(operation: str, **params) -> dict:
     """Call an operation on the MDG peer's HTTP interface."""
     url = f"{PEER_URL}/{operation}"
     if params:
-        url = f"{url}?{urllib.parse.urlencode(params)}"
+        # quote, not quote_plus: the peer's query parser decodes %XX but not '+',
+        # so a plus-encoded space arrives literally and corrupts the value.
+        url = f"{url}?{urllib.parse.urlencode(params, quote_via=urllib.parse.quote)}"
     try:
         with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as response:
             body = response.read().decode("utf-8", "replace")
@@ -91,8 +107,7 @@ def peer_op(operation: str, **params) -> dict:
 def cc_request(method: str, uri: str, content: dict | None = None) -> dict | None:
     params = {"method": method, "uri": uri}
     if content is not None:
-        # Compact separators: spaces would urlencode to '+', which the peer's
-        # query parser does not decode back, breaking JSON parsing on the CC.
+        # Compact separators keep the query short; peer_op handles space encoding.
         params["content"] = json.dumps(content, separators=(",", ":"))
     if DEVICE_ID:
         params["device_id"] = DEVICE_ID
@@ -275,14 +290,62 @@ def publish_onoff(client: mqtt.Client, devices) -> None:
             client.publish(f"{T_ONOFF}/{did}/state", str(state), qos=0, retain=True)
 
 
-def poll_once(client: mqtt.Client) -> None:
-    status = {}
+class Coalescer:
+    """Earliest-deadline request merger for a single consumer thread.
+
+    request(delay) records that work is wanted in `delay` seconds and wakes the
+    consumer; repeated calls collapse into the one earliest deadline, so N
+    writes in quick succession yield one read. take() claims a due deadline
+    exactly once, returning False when none is due. wait(timeout) blocks until
+    the next request() or `timeout`, whichever comes first.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._deadline: float | None = None
+
+    def request(self, delay: float = 0.0) -> None:
+        with self._lock:
+            at = time.monotonic() + delay
+            if self._deadline is None or at < self._deadline:
+                self._deadline = at
+        self._event.set()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self._deadline is None or time.monotonic() < self._deadline:
+                return False
+            self._deadline = None
+            return True
+
+    def wait(self, timeout: float) -> None:
+        with self._lock:
+            if self._deadline is not None:
+                timeout = min(timeout, self._deadline - time.monotonic())
+        self._event.wait(max(timeout, 0.05))
+        self._event.clear()
+
+
+_refresh = Coalescer()
+
+
+def request_refresh(delay: float = WRITE_REFRESH_SECONDS) -> None:
+    """Ask the poller for one CC read in `delay` seconds, merged with any read
+    already pending."""
+    _refresh.request(delay)
+
+
+def publish_peer_status(client: mqtt.Client) -> bool:
+    """Publish grid connectivity from the peer's local status, nudging the peer
+    to reconnect when detached. Returns whether it is attached to the grid.
+    Makes no CC call."""
     try:
         status = peer_op("status")
     except PeerError as exc:
         LOG.warning("peer unreachable: %s", exc)
         client.publish(T_AVAILABILITY, "offline", qos=1, retain=True)
-        return
+        return False
 
     connected = bool(status.get("connected_to_mdg"))
     client.publish(T_GRID, "ON" if connected else "OFF", qos=1, retain=True)
@@ -293,45 +356,72 @@ def poll_once(client: mqtt.Client) -> None:
             peer_op("connect")
         except PeerError as exc:
             LOG.warning("connect failed: %s", exc)
-        return
+    return connected
 
+
+def poll_world(client: mqtt.Client) -> bool:
+    """Read GET /api/world in one CC call and publish every topic derived from
+    it: availability, house modes, pause and vacation state, vacation
+    temperature, per-room climate, on/off devices. Returns read success.
+
+    /api/world nests each section bare where the per-endpoint URIs wrap theirs
+    in {"status":..,"content":..}, so sections are re-wrapped before reuse.
+    """
     try:
-        modes = cc_request("GET", "/api/modes")
+        world = cc_request("GET", "/api/world")
     except PeerError as exc:
-        LOG.warning("GET /api/modes failed: %s", exc)
+        LOG.warning("GET /api/world failed: %s", exc)
         client.publish(T_AVAILABILITY, "offline", qos=1, retain=True)
-        return
+        return False
+
+    content = world.get("content") if isinstance(world, dict) else None
+    if not isinstance(content, dict):
+        LOG.warning("GET /api/world returned no content object")
+        client.publish(T_AVAILABILITY, "offline", qos=1, retain=True)
+        return False
 
     client.publish(T_AVAILABILITY, "online", qos=1, retain=True)
-    client.publish(T_MODES, json.dumps(modes), qos=0, retain=True)
-    paused = mode_active(modes, "Pause")
-    if paused is not None:
-        client.publish(T_PAUSE_STATE, "ON" if paused else "OFF", qos=1, retain=True)
-    vacation = mode_active(modes, "Vacation")
-    if vacation is not None:
-        client.publish(T_VAC_STATE, "ON" if vacation else "OFF", qos=1, retain=True)
 
-    try:
-        rooms = cc_request("GET", "/api/rooms")
-        client.publish(T_ROOMS, json.dumps(rooms), qos=0, retain=True)
-        publish_rooms(client, rooms)
-    except PeerError as exc:
-        LOG.debug("GET /api/rooms failed: %s", exc)
+    modes = content.get("modes")
+    if modes is not None:
+        client.publish(T_MODES, json.dumps({"content": modes}), qos=0, retain=True)
+        paused = mode_active(modes, "Pause")
+        if paused is not None:
+            client.publish(T_PAUSE_STATE, "ON" if paused else "OFF", qos=1, retain=True)
+        vacation = mode_active(modes, "Vacation")
+        if vacation is not None:
+            client.publish(T_VAC_STATE, "ON" if vacation else "OFF", qos=1, retain=True)
 
-    try:
-        settings = cc_request("GET", "/api/settings/temperature")
-        content = settings.get("content") if isinstance(settings, dict) else None
-        vac = content.get("vacationTemperature") if isinstance(content, dict) else None
-        sp = vac.get("setpoint") if isinstance(vac, dict) else None
-        if sp is not None:
-            client.publish(T_VACTEMP_STATE, json.dumps(sp), qos=1, retain=True)
-    except PeerError as exc:
-        LOG.debug("GET /api/settings/temperature failed: %s", exc)
+    rooms = content.get("allRooms")
+    if isinstance(rooms, list):
+        client.publish(T_ROOMS, json.dumps({"content": rooms}), qos=0, retain=True)
+        publish_rooms(client, {"content": rooms})
 
-    try:
-        publish_onoff(client, cc_request("GET", "/api/onoffdevices"))
-    except PeerError as exc:
-        LOG.debug("GET /api/onoffdevices failed: %s", exc)
+    settings = content.get("temperatureSettings")
+    vac = settings.get("vacationTemperature") if isinstance(settings, dict) else None
+    sp = vac.get("setpoint") if isinstance(vac, dict) else None
+    if sp is not None:
+        client.publish(T_VACTEMP_STATE, json.dumps(sp), qos=1, retain=True)
+
+    onoff = content.get("onOffDevices")
+    if isinstance(onoff, list):
+        publish_onoff(client, {"content": onoff})
+    return True
+
+
+def poll_loop(client: mqtt.Client, stopping: threading.Event) -> None:
+    """Sole owner of CC reads. Publishes peer status every POLL_SECONDS, and
+    reads the CC when the world read falls due, when a write asked for one, or
+    FAIL_RETRY_SECONDS after a failed read."""
+    next_world = 0.0
+    while not stopping.is_set():
+        connected = publish_peer_status(client)
+        asked = _refresh.take()
+        if connected and (asked or time.monotonic() >= next_world):
+            if not poll_world(client):
+                request_refresh(FAIL_RETRY_SECONDS)
+            next_world = time.monotonic() + WORLD_POLL_SECONDS
+        _refresh.wait(min(POLL_SECONDS, max(next_world - time.monotonic(), 0.0)))
 
 
 def on_connect(client: mqtt.Client, userdata, flags, reason_code, properties=None):
@@ -342,8 +432,10 @@ def on_connect(client: mqtt.Client, userdata, flags, reason_code, properties=Non
     client.subscribe(f"{T_ROOM}/+/setpoint/set", qos=1)
     client.subscribe(f"{T_ONOFF}/+/set", qos=1)
     publish_discovery(client)
+    # Per-room and on/off discovery is republished from the next world read.
     _rooms_announced.clear()
     _onoff_announced.clear()
+    request_refresh(0.0)
 
 
 def _handle_pause(client: mqtt.Client, payload: str) -> None:
@@ -364,7 +456,7 @@ def _handle_pause(client: mqtt.Client, payload: str) -> None:
         return
     # Reflect immediately, then let the next poll confirm.
     client.publish(T_PAUSE_STATE, payload, qos=1, retain=True)
-    threading.Timer(3.0, poll_once, args=(client,)).start()
+    request_refresh()
 
 
 def _handle_setpoint(client: mqtt.Client, topic: str, payload: str) -> None:
@@ -382,7 +474,7 @@ def _handle_setpoint(client: mqtt.Client, topic: str, payload: str) -> None:
         LOG.error("setpoint write failed (room %s): %s", rid, exc)
         return
     client.publish(f"{T_ROOM}/{rid}/setpoint", json.dumps(value), qos=0, retain=True)
-    threading.Timer(3.0, poll_once, args=(client,)).start()
+    request_refresh()
 
 
 def _handle_vacation(client: mqtt.Client, payload: str) -> None:
@@ -397,7 +489,7 @@ def _handle_vacation(client: mqtt.Client, payload: str) -> None:
         LOG.error("vacation command failed: %s", exc)
         return
     client.publish(T_VAC_STATE, payload, qos=1, retain=True)
-    threading.Timer(3.0, poll_once, args=(client,)).start()
+    request_refresh()
 
 
 def _handle_vacation_temp(client: mqtt.Client, payload: str) -> None:
@@ -414,7 +506,7 @@ def _handle_vacation_temp(client: mqtt.Client, payload: str) -> None:
         LOG.error("vacation temperature write failed: %s", exc)
         return
     client.publish(T_VACTEMP_STATE, json.dumps(value), qos=1, retain=True)
-    threading.Timer(3.0, poll_once, args=(client,)).start()
+    request_refresh()
 
 
 def _handle_onoff(client: mqtt.Client, topic: str, payload: str) -> None:
@@ -437,7 +529,7 @@ def _handle_onoff(client: mqtt.Client, topic: str, payload: str) -> None:
         LOG.error("on/off write failed (device %s): %s", did, exc)
         return
     client.publish(f"{T_ONOFF}/{did}/state", payload, qos=0, retain=True)
-    threading.Timer(3.0, poll_once, args=(client,)).start()
+    request_refresh()
 
 
 def on_message(client: mqtt.Client, userdata, message: mqtt.MQTTMessage):
@@ -479,8 +571,13 @@ def main() -> None:
     client.on_message = on_message
 
     stopping = threading.Event()
+
+    def stop(*_):
+        stopping.set()
+        request_refresh(0.0)  # wake poll_loop out of its wait
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stopping.set())
+        signal.signal(sig, stop)
 
     while not stopping.is_set():
         try:
@@ -492,9 +589,7 @@ def main() -> None:
 
     client.loop_start()
     try:
-        while not stopping.is_set():
-            poll_once(client)
-            stopping.wait(POLL_SECONDS)
+        poll_loop(client, stopping)
     finally:
         client.publish(T_AVAILABILITY, "offline", qos=1, retain=True)
         client.loop_stop()

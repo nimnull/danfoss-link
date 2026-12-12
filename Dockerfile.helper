@@ -8,7 +8,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/br \
     && /opt/br/bin/pip install --no-cache-dir paho-mqtt==2.1.0
-COPY bridge/mqtt_bridge.py /bridge/mqtt_bridge.py
+COPY bridge/mqtt_bridge.py bridge/test_bridge.py /bridge/
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]

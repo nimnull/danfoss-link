@@ -93,6 +93,12 @@ local function init(config)
   config.enable_lan_comm = os.getenv("MDG_LAN") ~= "0"
   config.enable_mdns = os.getenv("MDG_MDNS") == "1"
   config.file_logging = false
+  -- common_peer_config defaults remote_logging to true with the vendor's
+  -- collector at remote_logging_ip:remote_logging_port (77.66.11.94:9999).
+  -- mdg_logging installs a connected UDP sink for every log level when this is
+  -- set, so leaving it true ships peer logs off-site; false installs no sink,
+  -- which also makes the enable-remote-logging operation a no-op.
+  config.remote_logging = false
   attach_log_sinks("init")
 end
 
