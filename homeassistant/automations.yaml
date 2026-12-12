@@ -61,14 +61,11 @@
     - service: switch.turn_off
       target:
         entity_id: switch.danfoss_link_cc_heating_pause
-    # Setpoint writes are rejected while Paused, so wait for the CC to actually
-    # exit Pause (bridge reflects + repolls) before restoring schedule setpoints.
+    # Dismisses the outage notification once the switch reports off, or after
+    # the 30 s timeout if it never does.
     - wait_template: "{{ is_state('switch.danfoss_link_cc_heating_pause', 'off') }}"
       timeout: "00:00:30"
     - delay: "00:00:08"
-    - service: script.turn_on
-      target:
-        entity_id: script.heating_restore_schedule_local
     - service: persistent_notification.dismiss
       data:
         notification_id: heating_pause_outage

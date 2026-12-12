@@ -12,6 +12,13 @@ services:
     image: dlre-helper
     container_name: dlre-helper
     restart: unless-stopped
+    # The vendor peer logs at debug and dumps its whole config per connect, so
+    # an uncapped json-file log grows without bound.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       # Durable peer identity + CC pairing (peer/data/app_key.pem, app_cert.pem,
       # pairings/<peer_id>). Must outlive the container.
@@ -31,6 +38,9 @@ services:
       MQTT_PASSWORD: ${MQTT_PASSWORD:-}
       TOPIC_PREFIX: ${TOPIC_PREFIX:-danfoss-link}
       POLL_SECONDS: ${POLL_SECONDS:-30}
+      WORLD_POLL_SECONDS: ${WORLD_POLL_SECONDS:-900}
+      WRITE_REFRESH_SECONDS: ${WRITE_REFRESH_SECONDS:-3}
+      FAIL_RETRY_SECONDS: ${FAIL_RETRY_SECONDS:-120}
       CC_DEVICE_ID: ${CC_DEVICE_ID:-}
     healthcheck:
       # Healthy == peer attached to the grid (the bridge depends on that).
