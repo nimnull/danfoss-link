@@ -2,11 +2,13 @@
 """Self-checks for the parts of the bridge that are not a straight API call.
 
 Run inside the bridge image (paho-mqtt must import):
-    docker exec dlre-helper python /app/test_bridge.py
+    docker exec dlre-helper /opt/br/bin/python /bridge/test_bridge.py
 """
 import threading
 import time
+from unittest import mock
 
+import mqtt_bridge
 from mqtt_bridge import Coalescer, mode_active
 
 
@@ -67,6 +69,47 @@ def test_mode_active_reads_bare_world_list():
     assert mode_active(modes, "Vacation") is False
     assert mode_active({"content": modes}, "Pause") is True
     assert mode_active(None, "Pause") is None
+
+
+def run_poll_loop(seconds, poll_seconds, status):
+    """Run poll_loop against a fake peer. `status(n)` gives the n-th grid state.
+    Returns the peer operations called and the availability values published."""
+    ops = []
+
+    def fake_peer_op(operation, **params):
+        ops.append(operation)
+        if operation == "status":
+            return {"connected_to_mdg": status(ops.count("status"))}
+        if operation == "cc-request":
+            return {"result": "ok", "payload": {"content": {}}}
+        return {}
+
+    client, stopping = mock.Mock(), threading.Event()
+    with mock.patch.multiple(mqtt_bridge, peer_op=fake_peer_op,
+                             POLL_SECONDS=poll_seconds, _refresh=Coalescer()):
+        loop = threading.Thread(target=mqtt_bridge.poll_loop, args=(client, stopping))
+        loop.start()
+        time.sleep(seconds)
+        stopping.set()
+        mqtt_bridge.request_refresh(0.0)
+        loop.join(5.0)
+    assert not loop.is_alive(), "poll_loop must stop"
+    availability = [c.args[1] for c in client.publish.call_args_list
+                    if c.args[0] == mqtt_bridge.T_AVAILABILITY]
+    return ops, availability
+
+
+def test_poll_loop_detached_keeps_poll_cadence():
+    """A detached peer is asked to connect once per POLL_SECONDS."""
+    ops, _ = run_poll_loop(0.5, 30.0, lambda n: False)
+    assert ops.count("connect") <= 2, f"{ops.count('connect')} connects in 0.5 s"
+
+
+def test_poll_loop_reads_cc_after_reconnect():
+    """A grid blip ends with a fresh CC read and availability back online."""
+    ops, availability = run_poll_loop(1.0, 0.1, lambda n: n != 3)
+    assert ops.count("cc-request") == 2, "one read at start, one after the blip"
+    assert availability == ["online", "offline", "online"], availability
 
 
 if __name__ == "__main__":

@@ -411,13 +411,17 @@ def poll_world(client: mqtt.Client) -> bool:
 
 def poll_loop(client: mqtt.Client, stopping: threading.Event) -> None:
     """Sole owner of CC reads. Publishes peer status every POLL_SECONDS, and
-    reads the CC when the world read falls due, when a write asked for one, or
-    FAIL_RETRY_SECONDS after a failed read."""
+    reads the CC when the world read falls due, when a write asked for one, when
+    the peer comes back to the grid, or FAIL_RETRY_SECONDS after a failed read."""
     next_world = 0.0
     while not stopping.is_set():
         connected = publish_peer_status(client)
         asked = _refresh.take()
-        if connected and (asked or time.monotonic() >= next_world):
+        if not connected:
+            next_world = 0.0  # read the CC as soon as the peer is back
+            _refresh.wait(POLL_SECONDS)
+            continue
+        if asked or time.monotonic() >= next_world:
             if not poll_world(client):
                 request_refresh(FAIL_RETRY_SECONDS)
             next_world = time.monotonic() + WORLD_POLL_SECONDS
